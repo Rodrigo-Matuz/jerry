@@ -75,6 +75,10 @@ usage() {
       Specify the subtitle language
     -n, --number
       Specify the episode number for an anime
+    --search-json
+      Non-interactively search AniList and print the results as JSON to stdout, then exit.
+      Requires jq. Intended for external frontends (e.g. the Vicinae extension); does not
+      prompt, download covers, or touch rofi/fzf. Example: jerry --search-json cyberpunk edgerunners
     --rofi, --dmenu, --external-menu
       Use an external menu (instead of the default fzf) to select an anime (default one is rofi, but this can be specified in the config file)
     -q, --quality
@@ -501,6 +505,49 @@ get_anime_from_list() {
         [ -z "$episodes_total" ] && episodes_total=9999
         score=$(printf "%s" "$choice" | $sed -nE "s@.* episodes \[([0-9]*)\].*@\1@p")
     fi
+}
+
+## HEADLESS / JSON FRONTEND SUPPORT ##
+# These functions are additive and do not alter the interactive flows above.
+# They are the integration surface for external frontends (e.g. the Vicinae
+# extension): no rofi/fzf, no prompts, no cover-image side effects, just a
+# single AniList GraphQL call whose full response is emitted as real JSON
+# (via jq) instead of being torn apart with sed into a tab-separated line.
+search_anime_anilist_json() {
+    if ! command -v jq >/dev/null 2>&1; then
+        printf '{"error":"jq is required for --search-json"}\n' >&2
+        return 1
+    fi
+    if [ "$show_adult_content" = true ]; then
+        isAdult_variable=""
+    else
+        isAdult_variable=",\"isAdult\":false"
+    fi
+    response=$(curl -s -X POST "$anilist_base" \
+        -H 'Content-Type: application/json' \
+        -d "{\"query\":\"query(\$page:Int = 1 \$search:String \$isAdult:Boolean = false){Page(page:\$page,perPage:20){media(type:ANIME search:\$search isAdult:\$isAdult sort:[SEARCH_MATCH]){id title{userPreferred}coverImage{extraLarge large color}startDate{year month day}episodes duration genres isAdult averageScore popularity description(asHtml:false)status(version:2)format}}}\",\"variables\":{\"search\":\"$1\"$isAdult_variable}}")
+
+    if ! printf '%s' "$response" | jq -e '.data.Page.media' >/dev/null 2>&1; then
+        printf '{"error":"unexpected AniList response","raw":%s}\n' "$(printf '%s' "$response" | jq -Rs .)" >&2
+        return 1
+    fi
+
+    printf '%s' "$response" | jq '[.data.Page.media[] | {
+        mediaId: .id,
+        title: .title.userPreferred,
+        year: .startDate.year,
+        episodes: .episodes,
+        duration: .duration,
+        status: .status,
+        format: .format,
+        coverUrl: .coverImage.extraLarge,
+        coverColor: .coverImage.color,
+        genres: .genres,
+        averageScore: .averageScore,
+        popularity: .popularity,
+        isAdult: .isAdult,
+        description: .description
+    }]'
 }
 
 search_anime_anilist() {
@@ -1594,6 +1641,10 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         --no-anilist) no_anilist=1 && shift ;;
+        --search-json)
+            headless_mode="search-json"
+            shift
+            ;;
         --rofi | --dmenu | --external-menu)
             use_external_menu=true
             shift
@@ -1653,6 +1704,7 @@ while [ $# -gt 0 ]; do
 done
 # check for update
 # check_update "A new update is out. Would you like to update jerry? [Y/n] "
+raw_query="$(printf "%s" "$query" | $sed -E 's/^ *//; s/ *$//')"
 query="$(printf "%s" "$query" | tr ' ' '-' | $sed "s/^-//g")"
 case "$provider" in
     allanime)
@@ -1675,6 +1727,15 @@ if [ "$image_preview" = true ]; then
         mkdir -p "/tmp/jerry/applications/"
         [ ! -L "$applications" ] && ln -sf "/tmp/jerry/applications/" "$applications"
     fi
+fi
+
+if [ -n "$headless_mode" ]; then
+    case "$headless_mode" in
+        search-json)
+            search_anime_anilist_json "$raw_query"
+            exit $?
+            ;;
+    esac
 fi
 
 main
