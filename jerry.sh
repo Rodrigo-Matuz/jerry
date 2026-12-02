@@ -84,6 +84,19 @@ usage() {
       (the "continue watching" list) and print it as JSON, then exit. Requires jq and
       AniList credentials (prompts for a token on first use, same as the interactive
       continue-watching flow, then caches it). Example: jerry --continue-json
+    --list-json [--list-status STATUS]
+      Non-interactively fetch the signed-in AniList user's full anime list (optionally
+      filtered to one status: CURRENT, REPEATING, COMPLETED, PAUSED, DROPPED, or PLANNING)
+      and print it as JSON, then exit. Requires jq and AniList credentials. Includes each
+      entry's AniList entry id, list status, progress, and score -- the read side of the
+      Update (Episodes, Status, Score) interactive flow. Example:
+      jerry --list-json --list-status CURRENT
+    --update-entry-json --media-id ID [--set-progress N] [--set-status STATUS] [--set-score N]
+      Non-interactively update an AniList list entry's progress, status, and/or score (any
+      combination; omitted fields are left unchanged) and print the updated entry as JSON,
+      then exit. Requires jq and AniList credentials. The headless equivalent of the
+      interactive Update (Episodes, Status, Score) flow. Example:
+      jerry --update-entry-json --media-id 21234 --set-progress 5 --set-status CURRENT
     --episodes-json
       Non-interactively resolve a provider's episode list for a given --media-id and print
       it as JSON, then exit. Requires --media-id and jq. Supports miruro (default) and
@@ -284,6 +297,21 @@ miruro_media() {
                     [ -n "$_me_var" ] && _me_sub=$(printf "%s\n" "$_me_hoisted" | grep -o "$_me_var"'\[[0-9]*\]={language:"en[^;]*' |
                         sed -n '1h;/[,{]default:true[,}]/h;$!d;x;s/.*file:"\([^"]*\)".*/\1/p')
                 fi
+                # Scraping a minified JS bundle for the subtitle URL is
+                # inherently fuzzy and has been observed to match a
+                # thumbnail/sprite image instead (or nothing at all, which
+                # leaves $_me_sub as the raw unmatched grep output rather
+                # than empty). Require an actual subtitle extension and a
+                # single line, or drop it -- a bad value here eventually set
+                # mpv's --sub-file with no value and crashed playback outright.
+                case "$_me_sub" in
+                    *"
+"*) _me_sub="" ;;
+                esac
+                case "$_me_sub" in
+                    *.vtt | *.srt | *.ass | *.ssa) ;;
+                    *) _me_sub="" ;;
+                esac
                 printf "%s\n" "$_me_prov" | sed 's/{server:"/\n{server:"/g' | grep '^{server:"' |
                     while IFS= read -r _me_srv; do
                         _me_name=$(printf "%s\n" "$_me_srv" | cut -d '"' -f 2)
@@ -344,9 +372,21 @@ miruro_select_quality() {
     miruro_is_hls=$(printf '%s' "$_mmeta" | cut -d'|' -f3)
     miruro_audio_link=$(printf '%s' "$_mmeta" | cut -d'|' -f4)
     miruro_sub_link=$(printf '%s' "$_mmeta" | cut -d'|' -f5)
-    if [ -n "$miruro_sub_link" ]; then
-        subs_links="$miruro_sub_link"
+    # Scraping subtitle URLs out of a minified JS bundle is inherently fuzzy
+    # (see miruro_media()'s _me_sub extraction) and has been observed to pick
+    # up a thumbnail/sprite image instead of a real subtitle file when a
+    # provider has no actual subtitles. Validate the extension before ever
+    # setting subs_arg -- an invalid/empty URL here must NOT leave subs_arg
+    # set, or mpv is invoked with `--sub-file` and no value and refuses to
+    # start at all (this was the "Playback failed" / exit-on-launch bug).
+    case "$miruro_sub_link" in
+        *.vtt | *.srt | *.ass | *.ssa) subs_links="$miruro_sub_link" ;;
+        *) subs_links="" ;;
+    esac
+    if [ -n "$subs_links" ]; then
         subs_arg="--sub-file"
+    else
+        subs_arg=""
     fi
 }
 
@@ -889,6 +929,89 @@ continue_watching_json() {
         coverColor: .media.coverImage.color,
         status: .media.status
     }]'
+}
+
+# Headless equivalent of get_anime_from_list() with an arbitrary status
+# filter (CURRENT/REPEATING/COMPLETED/PAUSED/DROPPED/PLANNING), for the
+# "Update Anime Info" command: unlike --continue-json this returns the
+# user's OWN list status + score per entry (not the media's airing status),
+# since that's what an update flow needs to show/edit.
+list_json() {
+    if ! command -v jq >/dev/null 2>&1; then
+        printf '{"error":"jq is required for --list-json"}\n' >&2
+        return 1
+    fi
+    check_credentials
+    response=$(curl -s -X POST "$anilist_base" \
+        -H 'Content-Type: application/json' \
+        -H "Authorization: Bearer $access_token" \
+        -d "{\"query\":\"query(\$userId:Int,\$type:MediaType){MediaListCollection(userId:\$userId,type:\$type){lists{entries{id mediaId status score progress media{id title{userPreferred}coverImage{extraLarge color}episodes status(version:2)}}}}}\",\"variables\":{\"userId\":$user_id,\"type\":\"ANIME\"}}")
+
+    if ! printf '%s' "$response" | jq -e '.data.MediaListCollection.lists' >/dev/null 2>&1; then
+        printf '{"error":"unexpected AniList response","raw":%s}\n' "$(printf '%s' "$response" | jq -Rs .)" >&2
+        return 1
+    fi
+
+    printf '%s' "$response" | jq --arg statusFilter "${1:-}" '
+        [.data.MediaListCollection.lists[].entries[]
+         | select($statusFilter == "" or .status == $statusFilter)
+         | {
+            entryId: .id,
+            mediaId: .mediaId,
+            title: .media.title.userPreferred,
+            listStatus: .status,
+            progress: .progress,
+            score: .score,
+            episodes: .media.episodes,
+            airingStatus: .media.status,
+            coverUrl: .media.coverImage.extraLarge,
+            coverColor: .media.coverImage.color
+        }]'
+}
+
+# Headless partial update of an AniList list entry (progress/status/score),
+# for the "Update Anime Info" command. Mirrors update_episode_from_list() /
+# update_status() / update_score()'s shared SaveMediaListEntry mutation, but
+# as a single call that only sets the fields the caller actually passed --
+# AniList leaves any field omitted from the GraphQL variables unchanged on
+# the existing entry, so this never clobbers progress when only changing
+# status (etc), same guarantee the interactive flows rely on.
+update_entry_json() {
+    if ! command -v jq >/dev/null 2>&1; then
+        printf '{"error":"jq is required for --update-entry-json"}\n' >&2
+        return 1
+    fi
+    if [ -z "$media_id" ]; then
+        printf '{"error":"--update-entry-json requires --media-id"}\n' >&2
+        return 1
+    fi
+    if [ -z "$set_progress" ] && [ -z "$set_status" ] && [ -z "$set_score" ]; then
+        printf '{"error":"--update-entry-json requires at least one of --set-progress, --set-status, --set-score"}\n' >&2
+        return 1
+    fi
+    check_credentials
+    _ue_vars="\"mediaId\":$media_id"
+    [ -n "$set_progress" ] && _ue_vars="$_ue_vars,\"progress\":$set_progress"
+    [ -n "$set_status" ] && _ue_vars="$_ue_vars,\"status\":\"$set_status\""
+    [ -n "$set_score" ] && _ue_vars="$_ue_vars,\"score\":$set_score"
+    response=$(curl -s -X POST "$anilist_base" \
+        -H 'Content-Type: application/json' \
+        -H "Authorization: Bearer $access_token" \
+        -d "{\"query\":\"mutation(\$mediaId:Int \$status:MediaListStatus \$score:Float \$progress:Int){SaveMediaListEntry(mediaId:\$mediaId status:\$status score:\$score progress:\$progress){id mediaId status score progress media{id title{userPreferred}episodes}}}\",\"variables\":{$_ue_vars}}")
+
+    if printf '%s' "$response" | jq -e '.errors' >/dev/null 2>&1; then
+        printf '{"error":"AniList rejected the update","raw":%s}\n' "$(printf '%s' "$response" | jq -Rs .)" >&2
+        return 1
+    fi
+    printf '%s' "$response" | jq '.data.SaveMediaListEntry | {
+        entryId: .id,
+        mediaId: .mediaId,
+        listStatus: .status,
+        score: .score,
+        progress: .progress,
+        title: .media.title.userPreferred,
+        episodes: .media.episodes
+    }'
 }
 
 # Reuses the EXISTING get_json()/extract_from_json() pipeline unchanged.
@@ -2090,6 +2213,30 @@ while [ $# -gt 0 ]; do
             headless_mode="continue-json"
             shift
             ;;
+        --list-json)
+            headless_mode="list-json"
+            shift
+            ;;
+        --list-status)
+            list_status_filter="$2"
+            shift 2
+            ;;
+        --update-entry-json)
+            headless_mode="update-entry-json"
+            shift
+            ;;
+        --set-progress)
+            set_progress="$2"
+            shift 2
+            ;;
+        --set-status)
+            set_status="$2"
+            shift 2
+            ;;
+        --set-score)
+            set_score="$2"
+            shift 2
+            ;;
         --episodes-json)
             headless_mode="episodes-json"
             shift
@@ -2218,6 +2365,14 @@ if [ -n "$headless_mode" ]; then
             ;;
         continue-json)
             continue_watching_json
+            exit $?
+            ;;
+        list-json)
+            list_json "$list_status_filter"
+            exit $?
+            ;;
+        update-entry-json)
+            update_entry_json
             exit $?
             ;;
         episodes-json)
