@@ -79,6 +79,28 @@ usage() {
       Non-interactively search AniList and print the results as JSON to stdout, then exit.
       Requires jq. Intended for external frontends (e.g. the Vicinae extension); does not
       prompt, download covers, or touch rofi/fzf. Example: jerry --search-json cyberpunk edgerunners
+    --episodes-json
+      Non-interactively resolve a provider's episode list for a given --media-id and print
+      it as JSON, then exit. Requires --media-id and jq. Currently allanime only.
+      Example: jerry --episodes-json --media-id 21234 --provider allanime
+    --stream-json
+      Non-interactively resolve a single episode's stream/subtitle links as JSON, then exit.
+      Requires --media-id, --episode-id, and --episode-number (from --episodes-json output).
+      Currently allanime only. Example:
+      jerry --stream-json --media-id 21234 --provider allanime --episode-id abc123 --episode-number 5
+    --play
+      Non-interactively resolve a stream URL and launch mpv directly, driven by --media-id/
+      --episode-id/--episode-number instead of prompts. Reuses the normal playback pipeline
+      (resume history, Discord presence, etc.) unchanged. Currently allanime only.
+    --media-id <id>
+      Explicit AniList media ID, used by --episodes-json/--stream-json/--play
+    --episode-id <id>
+      Explicit provider-native episode/show ID (from --episodes-json), used by --stream-json/--play
+    --episode-number <n>
+      Explicit episode number, used by --stream-json/--play (also still works with the
+      classic interactive -n/--number flag below)
+    --translation-type sub|dub
+      Explicit sub/dub selection for --stream-json/--play, skipping the interactive prompt
     --rofi, --dmenu, --external-menu
       Use an external menu (instead of the default fzf) to select an anime (default one is rofi, but this can be specified in the config file)
     -q, --quality
@@ -548,6 +570,172 @@ search_anime_anilist_json() {
         isAdult: .isAdult,
         description: .description
     }]'
+}
+
+## HEADLESS / JSON FRONTEND SUPPORT ##
+# These functions are additive and do not alter the interactive flows above.
+# They are the integration surface for external frontends (e.g. the Vicinae
+# extension): no rofi/fzf, no prompts, no cover-image side effects, just a
+# single AniList GraphQL call whose full response is emitted as real JSON
+# (via jq) instead of being torn apart with sed into a tab-separated line.
+search_anime_anilist_json() {
+    if ! command -v jq >/dev/null 2>&1; then
+        printf '{"error":"jq is required for --search-json"}\n' >&2
+        return 1
+    fi
+    if [ "$show_adult_content" = true ]; then
+        isAdult_variable=""
+    else
+        isAdult_variable=",\"isAdult\":false"
+    fi
+    response=$(curl -s -X POST "$anilist_base" \
+        -H 'Content-Type: application/json' \
+        -d "{\"query\":\"query(\$page:Int = 1 \$search:String \$isAdult:Boolean = false){Page(page:\$page,perPage:20){media(type:ANIME search:\$search isAdult:\$isAdult sort:[SEARCH_MATCH]){id title{userPreferred}coverImage{extraLarge large color}startDate{year month day}episodes duration genres isAdult averageScore popularity description(asHtml:false)status(version:2)format}}}\",\"variables\":{\"search\":\"$1\"$isAdult_variable}}")
+
+    if ! printf '%s' "$response" | jq -e '.data.Page.media' >/dev/null 2>&1; then
+        printf '{"error":"unexpected AniList response","raw":%s}\n' "$(printf '%s' "$response" | jq -Rs .)" >&2
+        return 1
+    fi
+
+    printf '%s' "$response" | jq '[.data.Page.media[] | {
+        mediaId: .id,
+        title: .title.userPreferred,
+        year: .startDate.year,
+        episodes: .episodes,
+        duration: .duration,
+        status: .status,
+        format: .format,
+        coverUrl: .coverImage.extraLarge,
+        coverColor: .coverImage.color,
+        genres: .genres,
+        averageScore: .averageScore,
+        popularity: .popularity,
+        isAdult: .isAdult,
+        description: .description
+    }]'
+}
+
+# Looks up the AniList userPreferred title for a media id. Needed because
+# allanime (and most providers) are searched by title text, not AniList id,
+# and headless callers only have the id (from --search-json output).
+anilist_title_for_media_id() {
+    if ! command -v jq >/dev/null 2>&1; then
+        printf '{"error":"jq is required"}\n' >&2
+        return 1
+    fi
+    curl -s -X POST "$anilist_base" \
+        -H 'Content-Type: application/json' \
+        -d "{\"query\":\"query(\$id:Int){Media(id:\$id,type:ANIME){title{userPreferred}}}\",\"variables\":{\"id\":$1}}" |
+        jq -r '.data.Media.title.userPreferred // empty'
+}
+
+# Non-interactive equivalent of get_episode_info()'s allanime branch: same
+# search query, but returns ALL candidate shows as JSON instead of
+# auto-selecting the only match or prompting via launcher(). The existing
+# interactive get_episode_info() is untouched; this is a parallel function
+# so upstream rebases of the scraping logic stay low-conflict.
+resolve_allanime_candidates_json() {
+    if ! command -v jq >/dev/null 2>&1; then
+        printf '{"error":"jq is required for --episodes-json"}\n' >&2
+        return 1
+    fi
+    query_title=$(printf "%s" "$1" | tr ' ' '+')
+    response=$(curl -s -X POST "https://api.$allanime_base/api" \
+        -H "User-Agent: Mozilla/5.0" \
+        -H "Content-Type: application/json" \
+        -H "Origin: https://allanime.to" \
+        --data-raw '{"variables":{"search":{"allowAdult":false,"allowUnknown":false,"query":"'"$query_title"'"},"limit":40,"page":1,"translationType":"sub","countryOrigin":"ALL"},"query":"query(        $search: SearchInput        $limit:Int        $page: Int        $translationType: VaildTranslationTypeEnumType        $countryOrigin: VaildCountryOriginEnumType    ) {    shows(        search: $search        limit: $limit        page: $page        translationType: $translationType        countryOrigin: $countryOrigin    ) {        edges {            _id name availableEpisodes __typename       }    }}"}')
+
+    if ! printf '%s' "$response" | jq -e '.data.shows.edges' >/dev/null 2>&1; then
+        printf '{"error":"unexpected AllAnime response","raw":%s}\n' "$(printf '%s' "$response" | jq -Rs .)" >&2
+        return 1
+    fi
+
+    printf '%s' "$response" | jq '[.data.shows.edges[] | {
+        providerShowId: ._id,
+        title: .name,
+        episodeCount: .availableEpisodes.sub
+    }]'
+}
+
+# Shared precondition for --stream-json / --play: both need an episode
+# already resolved to a provider-native episode_id + episode_number, which
+# the extension obtains from --episodes-json's candidates first.
+require_episode_selection() {
+    if [ "$provider" != "allanime" ]; then
+        printf '{"error":"--stream-json/--play currently only support --provider allanime (milestone: extend to other providers)"}\n' >&2
+        exit 1
+    fi
+    if [ -z "$episode_id" ] || [ -z "$episode_number" ]; then
+        printf '{"error":"--episode-id and --episode-number are required"}\n' >&2
+        exit 1
+    fi
+    [ -z "$translation_type" ] && translation_type="$sub_or_dub"
+    [ -z "$translation_type" ] && translation_type="sub"
+}
+
+episodes_json() {
+    if [ -z "$media_id" ]; then
+        printf '{"error":"--episodes-json requires --media-id"}\n' >&2
+        exit 1
+    fi
+    if [ "$provider" != "allanime" ]; then
+        printf '{"error":"--episodes-json currently only supports --provider allanime (milestone: extend to other providers)"}\n' >&2
+        exit 1
+    fi
+    anilist_title=$(anilist_title_for_media_id "$media_id")
+    if [ -z "$anilist_title" ]; then
+        printf '{"error":"could not resolve AniList title for media id %s"}\n' "$media_id" >&2
+        exit 1
+    fi
+    candidates=$(resolve_allanime_candidates_json "$anilist_title") || exit 1
+    printf '{"mediaId":%s,"provider":"allanime","title":%s,"candidates":%s}\n' \
+        "$media_id" "$(printf '%s' "$anilist_title" | jq -Rs .)" "$candidates"
+}
+
+# Reuses the EXISTING get_json()/extract_from_json() pipeline unchanged.
+# extract_from_json() already special-cases json_output=true for allanime
+# (and aniwatch/hdrezka) by printing a stream-links JSON object and exiting
+# 0 itself -- that's the pre-existing -j/--json behavior. This function just
+# supplies episode_id/episode_number/translation_type explicitly instead of
+# relying on prior interactive state, so it can be called in a single
+# headless invocation.
+stream_json() {
+    require_episode_selection
+    json_output=true
+    progress=$((episode_number - 1))
+    get_json
+    # get_json/extract_from_json exits 0 itself on success for allanime;
+    # reaching this line means it didn't produce output.
+    printf '{"error":"no stream data returned"}\n' >&2
+    exit 1
+}
+
+# Headless equivalent of watch_anime(), minus the interactive anime/episode
+# selection (caller already resolved media_id/episode_id/episode_number via
+# --search-json + --episodes-json) and minus the Sub/Dub prompt (defaults to
+# sub_or_dub config, override with --translation-type). Reuses get_json()
+# and play_video() completely unchanged, so mpv invocation, resume history,
+# and AniList/Discord integrations all keep working exactly as before.
+play_headless() {
+    require_episode_selection
+    using_number=1
+    progress=$((episode_number - 1))
+    [ -z "$episodes_total" ] && episodes_total=9999
+    [ -z "$title" ] && title=$(anilist_title_for_media_id "$media_id")
+    # Headless callers haven't run check_credentials(), so there is no
+    # AniList access_token available here. Default to local history-only
+    # tracking (same behavior as -j/--json and --no-anilist) unless the
+    # caller explicitly set no_anilist=0 via config to opt into AniList sync
+    # (in which case they're responsible for check_credentials() having run,
+    # e.g. by also calling the interactive flow once beforehand).
+    [ -z "$no_anilist" ] && no_anilist=1
+    get_json
+    if [ -z "$video_link" ]; then
+        printf '{"error":"could not resolve a stream URL"}\n' >&2
+        exit 1
+    fi
+    play_video
 }
 
 search_anime_anilist() {
@@ -1645,6 +1833,38 @@ while [ $# -gt 0 ]; do
             headless_mode="search-json"
             shift
             ;;
+        --episodes-json)
+            headless_mode="episodes-json"
+            shift
+            ;;
+        --stream-json)
+            headless_mode="stream-json"
+            shift
+            ;;
+        --play)
+            headless_mode="play"
+            shift
+            ;;
+        --media-id)
+            media_id="$2"
+            shift 2
+            ;;
+        --episode-id)
+            episode_id="$2"
+            shift 2
+            ;;
+        --episode-number)
+            episode_number="$2"
+            shift 2
+            ;;
+        --episodes-total)
+            episodes_total="$2"
+            shift 2
+            ;;
+        --translation-type)
+            translation_type="$2"
+            shift 2
+            ;;
         --rofi | --dmenu | --external-menu)
             use_external_menu=true
             shift
@@ -1733,6 +1953,18 @@ if [ -n "$headless_mode" ]; then
     case "$headless_mode" in
         search-json)
             search_anime_anilist_json "$raw_query"
+            exit $?
+            ;;
+        episodes-json)
+            episodes_json
+            exit $?
+            ;;
+        stream-json)
+            stream_json
+            exit $?
+            ;;
+        play)
+            play_headless
             exit $?
             ;;
     esac
