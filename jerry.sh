@@ -79,15 +79,20 @@ usage() {
       Non-interactively search AniList and print the results as JSON to stdout, then exit.
       Requires jq. Intended for external frontends (e.g. the Vicinae extension); does not
       prompt, download covers, or touch rofi/fzf. Example: jerry --search-json cyberpunk edgerunners
+    --continue-json
+      Non-interactively fetch the signed-in AniList user's CURRENT/REPEATING anime list
+      (the "continue watching" list) and print it as JSON, then exit. Requires jq and
+      AniList credentials (prompts for a token on first use, same as the interactive
+      continue-watching flow, then caches it). Example: jerry --continue-json
     --episodes-json
       Non-interactively resolve a provider's episode list for a given --media-id and print
-      it as JSON, then exit. Requires --media-id and jq. Currently allanime only.
-      Example: jerry --episodes-json --media-id 21234 --provider allanime
+      it as JSON, then exit. Requires --media-id and jq. Supports miruro (default) and
+      allanime (legacy). Example: jerry --episodes-json --media-id 21234 --provider miruro
     --stream-json
       Non-interactively resolve a single episode's stream/subtitle links as JSON, then exit.
       Requires --media-id, --episode-id, and --episode-number (from --episodes-json output).
-      Currently allanime only. Example:
-      jerry --stream-json --media-id 21234 --provider allanime --episode-id abc123 --episode-number 5
+      Supports miruro (default) and allanime (legacy). Example:
+      jerry --stream-json --media-id 21234 --provider miruro --episode-id abc123 --episode-number 5
     --play
       Non-interactively resolve a stream URL and launch mpv directly, driven by --media-id/
       --episode-id/--episode-number instead of prompts. Reuses the normal playback pipeline
@@ -140,7 +145,7 @@ configuration() {
             *) player="mpv" ;;
         esac
     fi
-    [ -z "$provider" ] && provider="allanime"
+    [ -z "$provider" ] && provider="miruro"
     [ -z "$download_dir" ] && download_dir="$PWD"
     [ -z "$manga_dir" ] && manga_dir="$data_dir/jerry-manga"
     [ -z "$manga_format" ] && manga_format="image"
@@ -183,6 +188,168 @@ https://anilist.co/api/v2/oauth/authorize?client_id=9857&response_type=token : "
 }
 
 #### SCRAPING FUNCTIONS ####
+## MIRURO ##
+# AllAnime rotated its AES key/epoch/buildId every few days through 2026 and
+# became unmaintainable upstream (ani-cli issue #1993, closed 2026-11-25) --
+# ani-cli's own master branch switched its default provider to miruro.cx,
+# which needs no crypto at all. Ported verbatim from ani-cli master (as of
+# version_number=5.2.1) so this fork gets the same fix. AllAnime code below
+# is left in place for anyone who explicitly sets --provider allanime, but
+# miruro is now jerry's default.
+#shellcheck disable=SC2086
+miruro_curl() {
+    _curl_status=0
+    _response="$(curl -sL -A "$agent" --max-time 10 \
+        -w ' %{http_code}' "$@")" || _curl_status=$?
+
+    _http_code=${_response##* }
+    _response=${_response% *}
+
+    if [ "$_curl_status" -ne 0 ]; then
+        return 1
+    fi
+
+    if printf "%s" "$_response" | grep -qi "<title>Just a moment"; then
+        return 1
+    fi
+    case "$_http_code" in
+        2??) ;;
+        *) return 1 ;;
+    esac
+
+    printf "%s" "$_response"
+}
+
+# Returns tab-separated "<anilistId>:<miruroShowId>:<malId>\t<title>" lines,
+# one per candidate. The AniList id comes straight from miruro's own
+# external_ids, so callers can exact-match on AniList media id instead of
+# fuzzy-matching titles.
+miruro_search() {
+    _se_page="$(miruro_curl "$miruro_base/search" --get --data-urlencode "q=$1")" || return 1
+    printf "%s" "$_se_page" | grep 'items:\[' | sed 's/.*items:\[//; s/\],entityItems:.*//; s/},{id:"/}\n{id:"/g' |
+        sed -nE 's/^\{id:"([^"]+)".*external_ids:\{(.*)\},title:\{(.*)\},format:.*/\1:\n\2\n\3/
+            s/^(.*\n.*\n).*english:"([^"]+)".*/\1\2/
+            s/^(.*\n.*\n).*romaji:"([^"]*)".*/\1\2/
+            s/^(.*)\n(.*mal:\["([^"]+)"\].*\n)/\1\3\n\2/
+            s/^(.*)\n.*anilist:\["([^"]+)"\].*\n(.*)$/\2:\1\t\3/p'
+}
+
+# Exact AniList-id match over miruro_search() results -- avoids the
+# interactive "pick a title, hope it's the right one" flow entirely when the
+# caller already has an AniList media id (true for every headless/--*-json
+# caller, which all start from AniList search results).
+miruro_resolve_by_anilist_id() {
+    printf "%s\n" "$2" | grep -m 1 "^$1:"
+}
+
+miruro_episodes() {
+    _ep_show="${1#*:}"
+    _ep_show="${_ep_show%%:*}"
+    _ep_page="$(miruro_curl "$miruro_base/watch/$_ep_show/x?ep=1")" || return 1
+    printf "%s" "$_ep_page" | grep -oE '[,{;]number:[0-9]+([.][0-9]+)?|[.]number=[0-9]+([.][0-9]+)?' |
+        sed 's/^[,{;]number://; s/^[.]number=//' | LC_ALL=C sort -nu
+}
+
+miruro_m3u8() {
+    [ "${1#*#EXTM3U}" != "$1" ] || return 1
+    _m3u8_list="$(printf "%s\n" "$1" | tr -d '\r')"
+    _m3u8_base="${2%%\?*}"
+    _m3u8_abs="s|>//|>https://|; s|>/|>$(printf "%s" "$2" | cut -d / -f 1-3)/|; \|>https*://|!s|>|>${_m3u8_base%/*}/|"
+    _m3u8_audio="$(printf "%s\n" "$_m3u8_list" | grep '^#EXT-X-MEDIA:.*TYPE=AUDIO' | grep -m 1 'DEFAULT=YES')"
+    [ -z "$_m3u8_audio" ] && _m3u8_audio="$(printf "%s\n" "$_m3u8_list" | grep -m 1 '^#EXT-X-MEDIA:.*TYPE=AUDIO')"
+    _m3u8_audio="$(printf "%s" "$_m3u8_audio" | sed -nE 's/.*URI="([^"]*)".*/>\1/p' | sed "$_m3u8_abs" | cut -c 2-)"
+    links="$(printf "%s\n" "$_m3u8_list" | sed -nE '/^#EXT-X-STREAM-INF:/{s/.*RESOLUTION=[0-9]+x([0-9]+).*/\1p/;s/^#.*/default/;N;s/\n([^#[:space:]])/ >\1/p;}' |
+        sed "$_m3u8_abs" | sort -n -r -s)"
+    [ -n "$links" ] || links="default >$2"
+}
+
+# $1 = miruro show id (NOT the compound "anilist:miruro:mal" key -- callers
+# pass miruro_show_id, already split out), $2 = sub|dub. Populates $links as
+# "<quality> ><url>|<referer>|<origin>|<is_hls 0/1>|<audio_url>|<sub_url>",
+# matching the pipe-separated shape select_quality()/play_video() expect.
+miruro_media() {
+    _me_page=$(miruro_curl "$miruro_base/watch/$1/x?ep=$2") || return 1
+    _me_hoisted=$(printf "%s\n" "$_me_page" | grep -m 1 'tracks:\[' | sed 's/tracks:\[.*//')
+    _me_tracks=$(printf "%s\n" "$_me_page" | grep 'tracks:\[' | sed 's/.*tracks:\[//; s/\],config:.*//; s/{track:"/\n{track:"/g')
+    _me_wanted="ssub sub"
+    [ "$3" = "dub" ] && _me_wanted="dub"
+    for _me_kind in $_me_wanted; do
+        _me_links=$(printf "%s\n" "$_me_tracks" | grep -m 1 -F "{track:\"$_me_kind\"" |
+            sed 's/{provider:"/\n{provider:"/g' | grep '^{provider:"' |
+            while IFS= read -r _me_prov; do
+                _me_sub=$(printf "%s\n" "$_me_prov" | sed 's/} *, *{/}\n{/g' |
+                    grep -E 'language:"en(-[^"]+|g)?"|language:"[Ee]nglish"|label:"[Ee]nglish' | sed -n '1h;/[,{]default:true[,}]/h;$!d;x;s/.*file:"\([^"]*\)".*/\1/p')
+                if [ -z "$_me_sub" ]; then
+                    _me_var=$(printf "%s\n" "$_me_prov" | sed -n 's/.*subtitles:\([a-z]\)[,}].*/\1/p' | head -n 1)
+                    [ -n "$_me_var" ] && _me_sub=$(printf "%s\n" "$_me_hoisted" | grep -o "$_me_var"'\[[0-9]*\]={language:"en[^;]*' |
+                        sed -n '1h;/[,{]default:true[,}]/h;$!d;x;s/.*file:"\([^"]*\)".*/\1/p')
+                fi
+                printf "%s\n" "$_me_prov" | sed 's/{server:"/\n{server:"/g' | grep '^{server:"' |
+                    while IFS= read -r _me_srv; do
+                        _me_name=$(printf "%s\n" "$_me_srv" | cut -d '"' -f 2)
+                        [ -n "$_me_name" ] || continue
+                        _me_refr=$(printf "%s\n" "$_me_srv" | sed -nE 's/.*Referer:"([^"]*)".*/\1/p')
+                        _me_origin=$(printf "%s\n" "$_me_srv" | sed -nE 's/.*Origin:"([^"]*)".*/\1/p')
+                        [ -n "$_me_origin" ] || _me_origin=$(printf "%s" "$_me_refr" | sed -nE 's|^(https?://[^/]+).*|\1|p')
+                        printf "%s\n" "$_me_srv" | grep -o 'streams:\[[^]]*\]' | head -n 1 |
+                            sed 's/^streams:\[//; s/\]$//; s/},{url:"/}\n{url:"/g' | grep '^{url:"' |
+                            while IFS= read -r _me_stream; do
+                                _me_url=$(printf "%s\n" "$_me_stream" | sed -nE 's/.*url:"([^"]+)".*/\1/p')
+                                [ -n "$_me_url" ] || continue
+                                if printf "%s\n" "$_me_stream" | sed -nE 's/.*format:"([^"]+)".*/\1/p' | grep -q hls; then
+                                    _me_playlist=$(miruro_curl ${_me_origin:+-H "Origin: $_me_origin"} \
+                                        ${_me_refr:+-H "Referer: $_me_refr"} "$_me_url" 2>/dev/null) || continue
+                                    miruro_m3u8 "$_me_playlist" "$_me_url" || continue
+                                    _me_hls=1
+                                else
+                                    _me_q=$(printf "%s\n" "$_me_stream" | sed -nE 's/.*quality:"([^"]+)".*/\1/p')
+                                    links="${_me_q:-default} >${_me_url}"
+                                    _m3u8_audio=""
+                                    _me_hls=0
+                                fi
+                                printf "%s\n" "$links" | while IFS= read -r _me_line; do
+                                    printf '%s %s %s|%s|%s|%s|%s|%s\n' "${_me_line%% *}" "$_me_name" \
+                                        "${_me_line#* }" "$_me_refr" "$_me_origin" "$_me_hls" "$_m3u8_audio" "$_me_sub"
+                                done
+                            done
+                    done
+            done)
+        [ -n "$_me_links" ] && break
+    done
+    [ -n "$_me_links" ] || return 1
+    links=$(printf "%s\n" "$_me_links" | sort -n -r -s)
+}
+
+# jerry's own select_quality() (further down) assumes "<quality> >URL" lines
+# with nothing else after the URL -- miruro_media() lines carry extra
+# pipe-separated referer/origin/hls/audio/subtitle metadata after the URL
+# (see the format comment above miruro_media()), so miruro gets its own
+# quality picker that also splits that metadata out into globals play_video()
+# reads: $miruro_referer, $miruro_origin, $miruro_is_hls, $miruro_audio_link
+# (and $subs_links/$subs_arg, reusing the existing mpv subtitle plumbing).
+miruro_select_quality() {
+    case "$1" in
+        best) _mresult=$(printf "%s" "$links" | head -n1) ;;
+        worst) _mresult=$(printf "%s" "$links" | grep -E '^[0-9]{3,4}' | tail -n1) ;;
+        *) _mresult=$(printf "%s" "$links" | grep -m 1 -F "$1") ;;
+    esac
+    [ -z "$_mresult" ] && printf "Specified quality not found, defaulting to best\n" 1>&2 && _mresult=$(printf "%s" "$links" | head -n1)
+    _mrest="${_mresult#* }"
+    _mrest2="${_mrest#* }"
+    _murl_meta="${_mrest2#>}"
+    video_link="${_murl_meta%%|*}"
+    _mmeta="${_murl_meta#*|}"
+    miruro_referer=$(printf '%s' "$_mmeta" | cut -d'|' -f1)
+    miruro_origin=$(printf '%s' "$_mmeta" | cut -d'|' -f2)
+    miruro_is_hls=$(printf '%s' "$_mmeta" | cut -d'|' -f3)
+    miruro_audio_link=$(printf '%s' "$_mmeta" | cut -d'|' -f4)
+    miruro_sub_link=$(printf '%s' "$_mmeta" | cut -d'|' -f5)
+    if [ -n "$miruro_sub_link" ]; then
+        subs_links="$miruro_sub_link"
+        subs_arg="--sub-file"
+    fi
+}
+
 ## ALLANIME ##
 # this has been adapted from ani-cli
 
@@ -572,49 +739,6 @@ search_anime_anilist_json() {
     }]'
 }
 
-## HEADLESS / JSON FRONTEND SUPPORT ##
-# These functions are additive and do not alter the interactive flows above.
-# They are the integration surface for external frontends (e.g. the Vicinae
-# extension): no rofi/fzf, no prompts, no cover-image side effects, just a
-# single AniList GraphQL call whose full response is emitted as real JSON
-# (via jq) instead of being torn apart with sed into a tab-separated line.
-search_anime_anilist_json() {
-    if ! command -v jq >/dev/null 2>&1; then
-        printf '{"error":"jq is required for --search-json"}\n' >&2
-        return 1
-    fi
-    if [ "$show_adult_content" = true ]; then
-        isAdult_variable=""
-    else
-        isAdult_variable=",\"isAdult\":false"
-    fi
-    response=$(curl -s -X POST "$anilist_base" \
-        -H 'Content-Type: application/json' \
-        -d "{\"query\":\"query(\$page:Int = 1 \$search:String \$isAdult:Boolean = false){Page(page:\$page,perPage:20){media(type:ANIME search:\$search isAdult:\$isAdult sort:[SEARCH_MATCH]){id title{userPreferred}coverImage{extraLarge large color}startDate{year month day}episodes duration genres isAdult averageScore popularity description(asHtml:false)status(version:2)format}}}\",\"variables\":{\"search\":\"$1\"$isAdult_variable}}")
-
-    if ! printf '%s' "$response" | jq -e '.data.Page.media' >/dev/null 2>&1; then
-        printf '{"error":"unexpected AniList response","raw":%s}\n' "$(printf '%s' "$response" | jq -Rs .)" >&2
-        return 1
-    fi
-
-    printf '%s' "$response" | jq '[.data.Page.media[] | {
-        mediaId: .id,
-        title: .title.userPreferred,
-        year: .startDate.year,
-        episodes: .episodes,
-        duration: .duration,
-        status: .status,
-        format: .format,
-        coverUrl: .coverImage.extraLarge,
-        coverColor: .coverImage.color,
-        genres: .genres,
-        averageScore: .averageScore,
-        popularity: .popularity,
-        isAdult: .isAdult,
-        description: .description
-    }]'
-}
-
 # Looks up the AniList userPreferred title for a media id. Needed because
 # allanime (and most providers) are searched by title text, not AniList id,
 # and headless callers only have the id (from --search-json output).
@@ -658,14 +782,49 @@ resolve_allanime_candidates_json() {
     }]'
 }
 
+# Non-interactive equivalent of get_episode_info()'s miruro branch: resolves
+# AniList-id-exact candidates via miruro's own external_ids (same mechanism
+# described above get_episode_info()'s miruro case), falling back to all
+# search results if nothing matches exactly. Fetches each candidate's
+# episode count via miruro_episodes() (an extra request per candidate --
+# cheap when AniList id matching narrows this to one, as it normally does).
+resolve_miruro_candidates_json() {
+    if ! command -v jq >/dev/null 2>&1; then
+        printf '{"error":"jq is required for --episodes-json"}\n' >&2
+        return 1
+    fi
+    miruro_results=$(miruro_search "$2") || {
+        printf '{"error":"could not reach miruro.cx"}\n' >&2
+        return 1
+    }
+    if [ -z "$miruro_results" ]; then
+        printf '[]'
+        return 0
+    fi
+    exact=$(miruro_resolve_by_anilist_id "$1" "$miruro_results")
+    [ -n "$exact" ] && miruro_results="$exact"
+    printf '%s\n' "$miruro_results" | while IFS="$(printf '\t')" read -r _mc_key _mc_title; do
+        [ -z "$_mc_key" ] && continue
+        _mc_show_id="${_mc_key#*:}"
+        _mc_show_id="${_mc_show_id%%:*}"
+        _mc_count=$(miruro_episodes "$_mc_key" | wc -l | tr -d ' ')
+        [ "$_mc_count" -gt 0 ] 2>/dev/null || _mc_count="null"
+        jq -cn --arg id "$_mc_show_id" --arg title "$_mc_title" --argjson count "$_mc_count" \
+            '{providerShowId:$id, title:$title, episodeCount:$count}'
+    done | jq -cs '.'
+}
+
 # Shared precondition for --stream-json / --play: both need an episode
 # already resolved to a provider-native episode_id + episode_number, which
 # the extension obtains from --episodes-json's candidates first.
 require_episode_selection() {
-    if [ "$provider" != "allanime" ]; then
-        printf '{"error":"--stream-json/--play currently only support --provider allanime (milestone: extend to other providers)"}\n' >&2
-        exit 1
-    fi
+    case "$provider" in
+        allanime | miruro) ;;
+        *)
+            printf '{"error":"--stream-json/--play currently only support --provider allanime or miruro (milestone: extend to other providers)"}\n' >&2
+            exit 1
+            ;;
+    esac
     if [ -z "$episode_id" ] || [ -z "$episode_number" ]; then
         printf '{"error":"--episode-id and --episode-number are required"}\n' >&2
         exit 1
@@ -679,18 +838,57 @@ episodes_json() {
         printf '{"error":"--episodes-json requires --media-id"}\n' >&2
         exit 1
     fi
-    if [ "$provider" != "allanime" ]; then
-        printf '{"error":"--episodes-json currently only supports --provider allanime (milestone: extend to other providers)"}\n' >&2
-        exit 1
-    fi
     anilist_title=$(anilist_title_for_media_id "$media_id")
     if [ -z "$anilist_title" ]; then
         printf '{"error":"could not resolve AniList title for media id %s"}\n' "$media_id" >&2
         exit 1
     fi
-    candidates=$(resolve_allanime_candidates_json "$anilist_title") || exit 1
-    printf '{"mediaId":%s,"provider":"allanime","title":%s,"candidates":%s}\n' \
-        "$media_id" "$(printf '%s' "$anilist_title" | jq -Rs .)" "$candidates"
+    case "$provider" in
+        allanime) candidates=$(resolve_allanime_candidates_json "$anilist_title") || exit 1 ;;
+        miruro) candidates=$(resolve_miruro_candidates_json "$media_id" "$anilist_title") || exit 1 ;;
+        *)
+            printf '{"error":"--episodes-json currently only supports --provider allanime or miruro (milestone: extend to other providers)"}\n' >&2
+            exit 1
+            ;;
+    esac
+    printf '{"mediaId":%s,"provider":"%s","title":%s,"candidates":%s}\n' \
+        "$media_id" "$provider" "$(printf '%s' "$anilist_title" | jq -Rs .)" "$candidates"
+}
+
+# Headless equivalent of get_anime_from_list()'s interactive "continue
+# watching" flow -- same AniList MediaListCollection query, but returns the
+# CURRENT/REPEATING list as JSON instead of an fzf/rofi picker. Reuses
+# check_credentials() unchanged (same ~/.local/share/jerry/anilist_token.txt
+# / anilist_user_id.txt caches an interactive jerry run would have created,
+# or prompts for one here if missing -- this is the one headless entrypoint
+# that still needs a real stdin prompt, since AniList's "continue watching"
+# list is inherently account-scoped and has no anonymous equivalent).
+continue_watching_json() {
+    if ! command -v jq >/dev/null 2>&1; then
+        printf '{"error":"jq is required for --continue-json"}\n' >&2
+        return 1
+    fi
+    check_credentials
+    response=$(curl -s -X POST "$anilist_base" \
+        -H 'Content-Type: application/json' \
+        -H "Authorization: Bearer $access_token" \
+        -d "{\"query\":\"query(\$userId:Int,\$type:MediaType){MediaListCollection(userId:\$userId,type:\$type,status_in:[CURRENT,REPEATING]){lists{entries{mediaId progress media{id title{userPreferred}coverImage{extraLarge color}episodes status(version:2)}}}}}\",\"variables\":{\"userId\":$user_id,\"type\":\"ANIME\"}}")
+
+    if ! printf '%s' "$response" | jq -e '.data.MediaListCollection.lists' >/dev/null 2>&1; then
+        printf '{"error":"unexpected AniList response","raw":%s}\n' "$(printf '%s' "$response" | jq -Rs .)" >&2
+        return 1
+    fi
+
+    printf '%s' "$response" | jq '[.data.MediaListCollection.lists[].entries[] | {
+        mediaId: .mediaId,
+        title: .media.title.userPreferred,
+        progress: .progress,
+        episodes: .media.episodes,
+        nextEpisode: (.progress + 1),
+        coverUrl: .media.coverImage.extraLarge,
+        coverColor: .media.coverImage.color,
+        status: .media.status
+    }]'
 }
 
 # Reuses the EXISTING get_json()/extract_from_json() pipeline unchanged.
@@ -1100,6 +1298,30 @@ get_anilist_info() {
 #### ANIME SCRAPING FUNCTIONS ####
 get_episode_info() {
     case "$provider" in
+        miruro)
+            miruro_results=$(miruro_search "$(printf "%s" "$title" | tr '+' ' ')") || exit 1
+            [ -z "$miruro_results" ] && exit 1
+            # Exact AniList-id match first (always available: jerry already
+            # resolved $media_id via AniList before calling watch_anime()) --
+            # this is what removes the "pick blind, go back, recount" problem
+            # the fuzzy allanime title search had: there's only ever one
+            # candidate once the AniList id matches, no guessing required.
+            miruro_match=$(miruro_resolve_by_anilist_id "$media_id" "$miruro_results")
+            if [ -z "$miruro_match" ]; then
+                if [ "$(printf "%s\n" "$miruro_results" | wc -l)" -eq 1 ]; then
+                    send_notification "Jerry" "" "" "Since there is only one result, it was automatically selected"
+                    miruro_match=$miruro_results
+                else
+                    miruro_match=$(printf "%s" "$miruro_results" | launcher "Choose anime: " 2)
+                fi
+            fi
+            [ -z "$miruro_match" ] && exit 1
+            miruro_show_id=$(printf "%s" "$miruro_match" | cut -f1)
+            miruro_show_id="${miruro_show_id#*:}"
+            miruro_show_id="${miruro_show_id%%:*}"
+            episode_number=$((progress + 1))
+            episode_info=$(printf "%s\t%s" "$miruro_show_id" "$title")
+            ;;
         allanime)
             query_title=$(printf "%s" "$title" | tr ' ' '+')
             response=$(curl -s -X POST "https://api.$allanime_base/api" \
@@ -1335,6 +1557,31 @@ get_filemoon_links() {
 
 get_json() {
     case "$provider" in
+        miruro)
+            miruro_media "$episode_id" "$episode_number" "$translation_type" || {
+                [ "$json_output" = true ] && printf '{}\n' && exit 0
+                send_notification "Error" "" "" "No sources found for $translation_type"
+                exit 1
+            }
+            if [ "$json_output" = true ]; then
+                printf '{\n'
+                _mj_first=1
+                printf '%s\n' "$links" | while IFS='>' read -r _mj_q _mj_rest; do
+                    _mj_q="$(printf '%s' "$_mj_q" | sed 's/[[:space:]]*$//' | cut -d' ' -f1)"
+                    _mj_url="${_mj_rest%%|*}"
+                    [ -z "$_mj_url" ] && continue
+                    [ "$_mj_first" = 1 ] || printf ',\n'
+                    _mj_first=0
+                    printf '  "%s": "%s"' "$_mj_q" "$_mj_url"
+                done
+                printf '\n}\n'
+                exit 0
+            fi
+            miruro_select_quality "$quality"
+            [ -z "$video_link" ] && exit 1
+            [ "$((progress + 1))" -eq "$episodes_total" ] && status="COMPLETED" || status="CURRENT"
+            return 0
+            ;;
         allanime)
             episode_embed_gql='query ($showId: String!, $translationType: VaildTranslationTypeEnumType!, $episodeString: String!) { episode( showId: $showId translationType: $translationType episodeString: $episodeString ) { episodeString sourceUrls }}'
 
@@ -1505,6 +1752,12 @@ play_video() {
             [ -n "$history" ] && resume_from=$(printf "%s" "$history" | cut -f3)
             opts="$player_arguments"
             [ "$provider" = "allanime" ] && opts="$opts --http-header-fields-append=Referer:https://allanime.day/"
+            if [ "$provider" = "miruro" ]; then
+                [ -n "$miruro_referer" ] && opts="$opts --referrer=${miruro_referer}"
+                [ -n "$miruro_origin" ] && opts="$opts --http-header-fields-append=Origin:${miruro_origin}"
+                [ "$miruro_is_hls" = "1" ] && opts="$opts --demuxer-lavf-format=hls"
+                [ -n "$miruro_audio_link" ] && opts="$opts --audio-file=${miruro_audio_link}"
+            fi
             if [ -n "$resume_from" ]; then
                 opts="$opts --start=${resume_from}"
                 send_notification "Resuming from" "" "" "$resume_from"
@@ -1833,6 +2086,10 @@ while [ $# -gt 0 ]; do
             headless_mode="search-json"
             shift
             ;;
+        --continue-json)
+            headless_mode="continue-json"
+            shift
+            ;;
         --episodes-json)
             headless_mode="episodes-json"
             shift
@@ -1934,6 +2191,10 @@ case "$provider" in
         allanime_key="$(printf '%s' 'Xot36i3lK3:v1' | openssl dgst -sha256 -binary | od -A n -t x1 | tr -d ' \n')"
         agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/121.0"
         ;;
+    miruro)
+        miruro_base="https://miruro.cx"
+        agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        ;;
     zoro | kaido | aniwatch) provider="aniwatch" ;;
     yugen | yugenanime) provider="yugen" ;;
     hdrezka | rezka) provider="hdrezka" ;;
@@ -1953,6 +2214,10 @@ if [ -n "$headless_mode" ]; then
     case "$headless_mode" in
         search-json)
             search_anime_anilist_json "$raw_query"
+            exit $?
+            ;;
+        continue-json)
+            continue_watching_json
             exit $?
             ;;
         episodes-json)
