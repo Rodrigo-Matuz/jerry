@@ -1893,7 +1893,13 @@ play_video() {
             if [ "$provider" = "miruro" ]; then
                 [ -n "$miruro_referer" ] && opts="$opts --referrer=${miruro_referer}"
                 [ -n "$miruro_origin" ] && opts="$opts --http-header-fields-append=Origin:${miruro_origin}"
-                [ "$miruro_is_hls" = "1" ] && opts="$opts --demuxer-lavf-format=hls"
+                # --demuxer-lavf-format is global: it also applies to the
+                # external --sub-file, so forcing "hls" makes mpv reject a
+                # perfectly valid ASS/VTT subtitle ("No sub streams in
+                # file"). The video playlist is a real #EXTM3U that lavf
+                # auto-detects anyway, so only force hls when there's no
+                # subtitle to protect.
+                [ "$miruro_is_hls" = "1" ] && [ -z "$subs_links" ] && opts="$opts --demuxer-lavf-format=hls"
                 [ -n "$miruro_audio_link" ] && opts="$opts --audio-file=${miruro_audio_link}"
             fi
             if [ -n "$resume_from" ]; then
@@ -1905,7 +1911,18 @@ play_video() {
                 if [ "$discord_presence" = "true" ]; then
                     eval "$presence_script_path" \"$player\" \"${title}\" \"${start_year}\" \"$((progress + 1))\" \"${video_link}\" \"${subs_links}\" ${opts} 2>&1 | tee $tmp_position
                 else
-                    $player "$video_link" $opts "$subs_arg" "$subs_links" --force-media-title="$displayed_title" --msg-level=ffmpeg/demuxer=error 2>&1 | tee $tmp_position
+                    # mpv only accepts "--opt=value" for sub-file(s);
+                    # "--sub-file" "<url>" as two argv entries is a fatal
+                    # "option requires parameter" error. Some providers set
+                    # subs_arg to the bare flag, others to "--flag=value"
+                    # already -- normalize to a single argv entry either way
+                    # (and never pass the URL a second time as a stray
+                    # playlist item).
+                    case "$subs_arg" in
+                        *=*) sub_opt="$subs_arg" ;;
+                        *) sub_opt="${subs_arg:---sub-file}=$subs_links" ;;
+                    esac
+                    $player "$video_link" $opts "$sub_opt" --force-media-title="$displayed_title" --msg-level=ffmpeg/demuxer=error 2>&1 | tee $tmp_position
                 fi
             else
                 send_notification "$title" "4000" "$images_cache_dir/$media_id.jpg" "$title"
